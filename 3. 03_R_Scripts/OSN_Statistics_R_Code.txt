@@ -1,0 +1,282 @@
+# OSN statistical analysis
+# Put the Excel files and in the working directory.
+library(readxl)
+
+folder <- "."
+out <- file.path(folder, "Stats")
+dir.create(out, showWarnings = FALSE)
+save_csv <- function(x, name) {
+  write.csv(x, file.path(out, paste0(name, ".csv")), row.names = FALSE)
+}
+
+sem <- function(x) sd(x) / sqrt(length(x))
+
+stars <- function(p) {
+  cut(p, c(-Inf, 0.0001, 0.001, 0.01, 0.05, Inf),
+      labels = c("****", "***", "**", "*", "ns"), right = FALSE)
+}
+
+holm <- function(d, family) {
+  stopifnot(all(is.finite(d$P_raw)))
+  d$P_adjusted <- ave(d$P_raw, family, FUN = function(p) p.adjust(p, "holm"))
+  d$Significance <- stars(d$P_adjusted)
+  d
+}
+
+compare_groups <- function(x, y, test) {
+  data.frame(N_control = length(x), Mean_control = mean(x), SEM_control = sem(x),
+             N_treated = length(y), Mean_treated = mean(y), SEM_treated = sem(y),
+             Difference = mean(y) - mean(x), Statistic = unname(test$statistic),
+             P_raw = test$p.value)
+}
+
+# IHC
+figs <- c("1", "2", "4", "5", "6", "7")
+files <- c("figure1starvationihcorganised", "figure2organised",
+           "figure4raborganised", "figure5organised",
+           "figure6npforganised", "figure7npforganised")
+paths <- list.files(folder, pattern = "[.]xlsx$", full.names = TRUE, ignore.case = TRUE)
+keys <- gsub("[ _-]", "", tolower(basename(paths)))
+
+read_ihc <- function(f) {
+  stem <- files[match(f, figs)]
+  suffix <- if (f == "1") c("(3)", "(2)", "") else ""
+  idx <- match(paste0(stem, suffix, ".xlsx"), keys)
+  path <- paths[na.omit(idx)[1]]
+  if (is.na(path)) stop("Missing IHC workbook for Figure ", f)
+  sheet <- match("analysis", tolower(trimws(excel_sheets(path))))
+  x <- read_excel(path, sheet = sheet)
+  names(x) <- tolower(trimws(names(x)))
+  ratio <- grep("_gfp_ratio$", names(x))
+  stopifnot(length(ratio) == 1)
+
+  marker <- switch(f, "4" = x$rab, "6" = "NPF", "7" = "NPF", x$marker)
+  ex <- switch(f, "1" = "Starvation", "2" = "Time course", "4" = x$experiment,
+               "5" = "Rab DN", "6" = "Dome RNAi", "7" = "FOXO / STAT92E")
+  pair <- switch(f, "2" = x$timepoint,
+                 "4" = ifelse(ex == "Starvation", "Baseline", x$timepoint),
+                 "5" = x$rab, "7" = sub(" .*", "", x$genotype), "Baseline")
+  label <- switch(f, "1" = x$state, "6" = x$genotype, "7" = x$genotype, x$condition)
+  label <- tolower(trimws(label))
+  arm <- ifelse(grepl("control$|^non-starved$", label), "C",
+                ifelse(grepl("rnai$|^starved$|^dn$", label), "T", NA))
+  d <- data.frame(Figure = f, Experiment = ex, Marker = marker,
+                  Compartment = x$compartment, Pair = pair, Arm = arm,
+                  ID = x$replicate, Ratio = as.numeric(x[[ratio]]))
+  stopifnot(!anyNA(d), !anyDuplicated(d[1:7]), all(is.finite(d$Ratio)))
+  d
+}
+
+ihc <- do.call(rbind, lapply(figs, read_ihc))
+ihc_sets <- split(ihc, ihc[1:5], drop = TRUE)
+ihc_stats <- do.call(rbind, lapply(ihc_sets, function(d) {
+  x <- d$Ratio[d$Arm == "C"]
+  y <- d$Ratio[d$Arm == "T"]
+  stopifnot(min(length(x), length(y)) >= 2)
+  test <- wilcox.test(x, y, exact = !anyDuplicated(c(x, y)), correct = TRUE)
+  data.frame(d[1, 1:5], compare_groups(x, y, test))
+}))
+names(ihc_stats)[names(ihc_stats) == "Statistic"] <- "U_control"
+family <- with(ihc_stats, interaction(Figure, Experiment, Marker, drop = TRUE))
+if (nrow(ihc_stats) != 58 || !all(table(family) %in% c(2, 4)))
+  warning("Check IHC comparison counts against the manuscript")
+save_csv(holm(ihc_stats, family), "IHC_Mann_Whitney")
+
+# Buoyancy by sucrose concentration
+buoy_file <- file.path(folder, "Mastersheet-Buoyancy-All-Genotypes-Organized.xlsx")
+concentrations <- c(7.89, 8.57, 9.37, 10.34, 11.54, 13.04)
+
+exact_u <- function(y, x) {
+  n <- length(y)
+  ranks <- rank(c(y, x), ties.method = "average")
+  observed <- sum(ranks[seq_len(n)])
+  expected <- n * mean(ranks)
+  sums <- combn(ranks, n, FUN = sum)
+  p <- mean(abs(sums - expected) >= abs(observed - expected) - 1e-12)
+  list(statistic = observed - n * (n + 1) / 2, p.value = p)
+}
+
+read_buoyancy <- function(sheet) {
+  d <- read_excel(buoy_file, sheet = sheet, range = "A1:M30",
+                  col_names = FALSE, col_types = "text", .name_repair = "minimal")
+  conc <- suppressWarnings(as.numeric(d[[1]]))
+  rows <- match(concentrations, conc)
+  if (anyNA(rows) || sum(conc %in% concentrations) != 6) stop("Check concentrations in ", sheet)
+  do.call(rbind, lapply(rows, function(i) {
+    v <- as.numeric(unlist(d[i, 2:13], use.names = FALSE))
+    stopifnot(length(v) == 12, all(is.finite(v)), all(v >= 0 & v <= 100), all(v %% 5 == 0))
+    y <- v[1:6]
+    x <- v[7:12]
+    data.frame(Experiment = sheet, Concentration = conc[i],
+               compare_groups(x, y, exact_u(y, x)))
+  }))
+}
+
+sheets <- excel_sheets(buoy_file)
+stopifnot(length(sheets) == 9)
+buoy <- do.call(rbind, lapply(sheets, read_buoyancy))
+names(buoy)[names(buoy) == "Statistic"] <- "U_RNAi"
+save_csv(holm(buoy, buoy$Experiment), "Buoyancy_Concentration_Holm")
+
+# Body weight and feeding
+assay_stats <- function(file, measure) {
+  d <- as.data.frame(read_excel(file.path(folder, file), sheet = 1))
+  ids <- c("Experiment", "Genotype", "Replicate")
+  stopifnot(all(c(ids, measure) %in% names(d)))
+  d$Genotype <- trimws(d$Genotype)
+  d$value <- as.numeric(d[[measure]])
+  stopifnot(nrow(d) > 0, !anyNA(d[ids]), !anyDuplicated(d[ids]), all(is.finite(d$value)))
+  if (measure == "Feeding_Percent") stopifnot(all(d$value >= 0 & d$value <= 100))
+
+  results <- lapply(split(d, d$Experiment), function(g) {
+    groups <- split(g$value, g$Genotype)
+    controls <- grep(" Ctrl$", names(groups), value = TRUE)
+    treated <- grep("-RNAi$", names(groups), value = TRUE)
+    stopifnot(length(controls) > 0, length(treated) > 0,
+              length(controls) + length(treated) == length(groups))
+    do.call(rbind, lapply(treated, function(target) {
+      ctrl <- if (length(controls) == 1) controls else sub(" .*", " Ctrl", target)
+      if (!ctrl %in% controls) stop("Check control for ", target, " in ", g$Experiment[1])
+      x <- groups[[ctrl]]
+      y <- groups[[target]]
+      stopifnot(min(length(x), length(y)) >= 2)
+      test <- wilcox.test(y, x, alternative = "two.sided", paired = FALSE,
+                         exact = !anyDuplicated(c(x, y)), correct = TRUE)
+      data.frame(Experiment = g$Experiment[1], Measure = measure,
+                 Control = ctrl, RNAi = target, compare_groups(x, y, test))
+    }))
+  })
+  results <- do.call(rbind, results)
+  names(results)[names(results) == "Statistic"] <- "U_RNAi"
+  holm(results, results$Experiment)
+}
+
+weight <- assay_stats("Raw_Data_Bodyweight_Assay.xlsx", "Bodyweight_mg")
+feeding <- assay_stats("Raw_Data_Feeding_Assay.xlsx", "Feeding_Percent")
+save_csv(weight, "Bodyweight_Mann_Whitney_Holm")
+save_csv(feeding, "Feeding_Mann_Whitney_Holm")
+
+# Two-choice assay
+choice_file <- file.path(folder, "Mastersheet-Twochoice-All-Genotypes-Revision.xlsx")
+drivers <- c("Orco", "Or47a", "Or7a")
+design <- data.frame(Gene = rep(c("Dome", "Foxo", "Stat92E"), each = 2),
+                     Odor = rep(c("PA", "EA"), 3),
+                     Control = c("Jing", "Jing", "Carmen", "Roshni", "Carmen", "Roshni"))
+
+read_plate <- function(sheet) {
+  d <- read_excel(choice_file, sheet = sheet, range = cell_cols("A:G"),
+                  col_names = FALSE, col_types = "text", .name_repair = "minimal")
+  names(d) <- c("Date", "Plate", "Larvae", "Control", "Odor", "Side", "Recorded_RI")
+  for (j in c(2:5, 7)) d[[j]] <- suppressWarnings(as.numeric(d[[j]]))
+  d <- as.data.frame(d)
+  d <- subset(d, !is.na(Plate) & Control + Odor > 0)
+  if (!nrow(d)) stop("No plates in ", sheet)
+  d$RI <- (d$Odor - d$Control) / (d$Odor + d$Control)
+  d$Sheet <- sheet
+  d
+}
+
+plates <- do.call(rbind, lapply(excel_sheets(choice_file), read_plate))
+if (any(abs(plates$RI - plates$Recorded_RI) > 1e-6, na.rm = TRUE))
+  warning("Check recorded RI values")
+save_csv(plates, "Twochoice_Plates")
+
+sets <- lapply(seq_len(nrow(design)), function(i) {
+  gene <- design$Gene[i]
+  odor <- design$Odor[i]
+  ctrl <- paste("Orco Ctrl", odor, paste0("(", design$Control[i], ")"))
+  sheets <- c(ctrl, paste(drivers, paste0(gene, "-RNAi"), odor))
+  stopifnot(all(sheets %in% plates$Sheet))
+  d <- plates[plates$Sheet %in% sheets, ]
+  d$Group <- factor(d$Sheet, levels = sheets, labels = c("Control", drivers))
+  data.frame(Gene = gene, Odor = odor, Group = d$Group, Sheet = d$Sheet, RI = d$RI)
+})
+names(sets) <- paste(design$Gene, design$Odor, sep = "_")
+
+desc <- do.call(rbind, lapply(sets, function(d) {
+  do.call(rbind, lapply(split(d, d$Group), function(g) {
+    x <- g$RI
+    sw <- shapiro.test(x)
+    data.frame(g[1, 1:4], N = length(x), Mean = mean(x), SD = sd(x),
+               SEM = sem(x), Median = median(x), W = unname(sw$statistic), P = sw$p.value)
+  }))
+}))
+save_csv(desc, "Twochoice_Descriptive_Shapiro")
+
+omnibus <- do.call(rbind, lapply(sets, function(d) {
+  d$Deviation <- abs(d$RI - ave(d$RI, d$Group, FUN = median))
+  bf <- oneway.test(Deviation ~ Group, data = d, var.equal = TRUE)
+  wa <- oneway.test(RI ~ Group, data = d, var.equal = FALSE)
+  data.frame(Gene = d$Gene[1], Odor = d$Odor[1], Test = c("Brown-Forsythe", "Welch ANOVA"),
+             F = unname(c(bf$statistic, wa$statistic)),
+             DF1 = c(bf$parameter[[1]], wa$parameter[[1]]),
+             DF2 = c(bf$parameter[[2]], wa$parameter[[2]]), P = c(bf$p.value, wa$p.value))
+}))
+save_csv(omnibus, "Twochoice_Omnibus")
+
+welch <- do.call(rbind, lapply(sets, function(d) {
+  x <- d$RI[d$Group == "Control"]
+  do.call(rbind, lapply(drivers, function(driver) {
+    y <- d$RI[d$Group == driver]
+    test <- t.test(y, x, var.equal = FALSE)
+    data.frame(Gene = d$Gene[1], Odor = d$Odor[1], Driver = driver,
+               Control_sheet = unique(d$Sheet[d$Group == "Control"]),
+               compare_groups(x, y, test), DF = unname(test$parameter),
+               CI_low = test$conf.int[1], CI_high = test$conf.int[2])
+  }))
+}))
+# Foxo and Stat92E share the same control within each odor.
+welch$Family <- with(welch, paste(ifelse(Gene == "Dome", "Dome", "Foxo_Stat92E"), Odor))
+save_csv(holm(welch, welch$Family), "Twochoice_Welch_Holm")
+
+pdf(file.path(out, "Twochoice_QQ.pdf"), width = 10, height = 8)
+for (d in sets) {
+  par(mfrow = c(2, 2))
+  for (group in levels(d$Group)) {
+    x <- d$RI[d$Group == group]
+    qqnorm(x, main = paste(d$Gene[1], d$Odor[1], group))
+    qqline(x, col = "red")
+  }
+}
+dev.off()
+
+# Dome PA sensitivity analysis
+d <- sets[["Dome_PA"]]
+kw <- kruskal.test(RI ~ Group, data = d)
+save_csv(data.frame(H = unname(kw$statistic), DF = unname(kw$parameter),
+                    P = kw$p.value), "Dome_PA_Kruskal_Wallis")
+
+r <- rank(d$RI, ties.method = "average")
+mr <- tapply(r, d$Group, mean)
+n <- table(d$Group)
+x <- d$RI[d$Group == "Control"]
+sensitivity <- do.call(rbind, lapply(drivers, function(driver) {
+  y <- d$RI[d$Group == driver]
+  mw <- wilcox.test(y, x, exact = FALSE, correct = TRUE)
+  z <- (mr[[driver]] - mr[["Control"]]) / sqrt(var(r) * (1/n[[driver]] + 1/n[["Control"]]))
+  data.frame(Driver = driver, Test = c("Mann-Whitney U", "Dunn Z"),
+             Statistic = unname(c(mw$statistic, z)), P_raw = c(mw$p.value, 2 * pnorm(-abs(z))))
+}))
+save_csv(holm(sensitivity, sensitivity$Test), "Dome_PA_Sensitivity_Holm")
+
+# Buoyancy AUC uses previously adjusted p-values
+auc_dir <- file.path(folder, "Buoyancy_AUC_Results")
+a <- read.csv(file.path(auc_dir, "Buoyancy_AUC_Trial_Values.csv"))
+s <- read.csv(file.path(auc_dir, "Buoyancy_AUC_Summary.csv"))
+xcol <- if ("AUC_Control" %in% names(a)) "AUC_Control" else "Control_AUC"
+ycol <- if ("AUC_RNAi" %in% names(a)) "AUC_RNAi" else "RNAi_AUC"
+pcol <- if ("Holm_Adjusted_P_Value" %in% names(s)) "Holm_Adjusted_P_Value" else "Adjusted_P_Value"
+stopifnot(xcol %in% names(a), ycol %in% names(a), pcol %in% names(s),
+          !anyNA(a$Experiment), !anyDuplicated(s$Experiment),
+          setequal(a$Experiment, s$Experiment), nrow(s) == 9)
+auc <- do.call(rbind, lapply(s$Experiment, function(id) {
+  x <- a[[xcol]][a$Experiment == id]
+  y <- a[[ycol]][a$Experiment == id]
+  p <- s[[pcol]][s$Experiment == id]
+  stopifnot(length(x) == 6, all(is.finite(c(x, y, p))), p >= 0, p <= 1)
+  data.frame(Experiment = id, N_control = length(x), Mean_control = mean(x),
+             SEM_control = sem(x), N_RNAi = length(y), Mean_RNAi = mean(y),
+             SEM_RNAi = sem(y), P_adjusted = p, Significance = stars(p))
+}))
+save_csv(auc, "Buoyancy_AUC")
+capture.output(sessionInfo(), file = file.path(out, "R_session.txt"))
